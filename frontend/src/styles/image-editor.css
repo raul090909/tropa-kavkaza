@@ -1,0 +1,5 @@
+.imageEditor { display:grid; gap:10px; min-width:0; }
+.imageEditor .imagePreview { width:100%; aspect-ratio:16/9; object-fit:cover; border-radius:6px; border:1px solid var(--line); }
+.imageEditor input[type=file] { max-width:100%; cursor:pointer; }
+.imageEditor button { justify-self:start; }
+.imageEditor .hint { margin:0; }

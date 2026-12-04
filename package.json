@@ -1,0 +1,18 @@
+{
+  "name": "tropa-kavkaza",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node scripts/setup.js && node server/app.js",
+    "setup": "node scripts/setup.js",
+    "test": "node --test tests/workflow.test.js",
+    "build": "npm --prefix frontend ci --include=dev && npm --prefix frontend run build"
+  },
+  "dependencies": {
+    "bcrypt": "^6.0.0",
+    "dotenv": "^18.0.7",
+    "express": "^5.3.0",
+    "express-session": "^1.19.0",
+    "pg": "^8.23.1"
+  }
+}

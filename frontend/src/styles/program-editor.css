@@ -1,0 +1,14 @@
+.programEditor { display: grid; gap: 12px; min-width: 0; }
+.programHeading, .programDayHeading { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.programHeading h3 { margin: 0; font-size: 24px; }
+.programDays { display: grid; gap: 12px; }
+.programDay { display: grid; gap: 10px; min-width: 0; padding: 14px; background: #f2f2e9; border: 1px solid var(--line); border-radius: 6px; }
+.programDayHeading strong { color: var(--green); font-size: 16px; }
+.programDay .programRemove { color: #85463e; border-color: #cbb6ae; }
+.programEditor .programAdd { justify-self: start; }
+.programEditor button:disabled { opacity: .5; cursor: not-allowed; }
+.programEditor textarea { min-height: 76px; }
+@media (max-width: 650px) {
+  .programDay { padding: 11px; }
+  .programHeading h3 { font-size: 21px; }
+}
