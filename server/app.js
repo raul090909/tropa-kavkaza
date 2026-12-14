@@ -7,15 +7,18 @@ const bcrypt=require('bcrypt');
 const {Pool,types}=require('pg');
 const PgSessionStore=require('./session');
 const {decodeImage}=require('./tour-image');
+const {snapshot,open,restore}=require('./backup');
 const {saveImage,existingImage,readImage}=require('./db-image');
 const {DomainError,ValidationError,stringField,integer,idOf,transaction,BookingService}=require('./domain');
 types.setTypeParser(1082,v=>v);
 if (!process.env.DATABASE_URL || !process.env.SESSION_SECRET || process.env.SESSION_SECRET.length<32 || process.env.SESSION_SECRET.startsWith('REPLACE_')) throw Error('Заполните DATABASE_URL и SESSION_SECRET в .env.');
+if(process.env.BACKUP_SECRET && process.env.BACKUP_SECRET.length<32) throw Error('BACKUP_SECRET должен содержать не менее 32 символов.');
 const db=new Pool({connectionString:process.env.DATABASE_URL,enableChannelBinding:true,connectionTimeoutMillis:15000,idleTimeoutMillis:30000,max:5});
 const booking=new BookingService(db);
 const app=express();
 app.disable('x-powered-by');
 const production=process.env.NODE_ENV==='production';
+let sessionGeneration=crypto.randomBytes(16).toString('hex');
 if(production) app.set('trust proxy',1);
 app.get('/healthz',async(req,res)=>{try{await db.query('SELECT 1 FROM tours LIMIT 1');res.status(200).send('ok');}catch{res.status(503).send('unavailable');}});
 app.get('/static/img/:file',async(req,res,next)=>{
@@ -27,10 +30,41 @@ app.get('/static/img/:file',async(req,res,next)=>{
 });
 app.use('/static',express.static(path.join(__dirname,'../public'),{setHeaders:res=>res.setHeader('X-Content-Type-Options','nosniff')}));
 const regularJson=express.json({limit:'45kb'});
+const backupJson=express.json({limit:'12mb'});
+const restorePath=req=>req.method==='POST'&&/^\/admin\/backup\/restore\/?$/i.test(req.path);
+let pending=0,restoring=false;
+app.use('/api',(req,res,next)=>{
+  const exclusive=restorePath(req);
+  if(restoring||(exclusive&&pending)) return res.status(503).json({message:'Выполняется другой запрос. Повторите операцию.'});
+  if(exclusive) restoring=true;
+  pending++;
+  let released=false;
+  const release=()=>{if(released||!req.responseEnded||req.activeHandlers)return;released=true;pending--;if(exclusive)restoring=false;};
+  const ended=()=>{req.responseEnded=true;release();};
+  res.once('finish',ended);res.once('close',ended);
+  req.releaseGate=release;
+  next();
+});
 const photoJson=express.json({limit:'3mb'});
-app.use('/api',(req,res,next)=>req.method==='POST'&&/^\/operator\/save\/?$/i.test(req.path)?next():regularJson(req,res,next));
+app.use('/api',(req,res,next)=>(restorePath(req)||(req.method==='POST'&&/^\/operator\/save\/?$/i.test(req.path)))?next():regularJson(req,res,next));
 app.use('/api', express.urlencoded({extended:false,limit:'45kb'}));
 const router=express.Router();
+function tracked(handler){
+  return function(req,res,next){
+    if(res.destroyed)return;
+    req.activeHandlers=(req.activeHandlers||0)+1;
+    const done=()=>{req.activeHandlers--;req.releaseGate?.();};
+    try{
+      const result=handler(req,res,next);
+      if(result&&typeof result.then==='function')return result.finally(done);
+      done();return result;
+    }catch(e){done();throw e;}
+  };
+}
+for(const method of ['get','post']){
+  const add=router[method].bind(router);
+  router[method]=(route,...handlers)=>add(route,...handlers.map(tracked));
+}
 app.use('/api',router);
 const attempts=new Map();
 const attemptWindow=15*60*1000;
@@ -56,14 +90,16 @@ app.locals.money=n=>Number(n).toLocaleString('ru-RU')+' ₽';
 app.locals.date=s=>s?new Date(String(s).slice(0,10)+'T12:00:00Z').toLocaleDateString('ru-RU',{day:'numeric',month:'long',year:'numeric',timeZone:'UTC'}):'';
 Object.assign(app.locals,{statuses,homes,albums});
 function view(res,page,title,data={}) {return res.json({page,title,...data,me:res.locals.me??null,csrf:res.locals.csrf??null});}
-router.use(async(req,res,next)=>{
+router.use(tracked(async(req,res,next)=>{
+  if(req.session.uid&&req.session.generation!==sessionGeneration)delete req.session.uid;
   req.session.csrf ||= crypto.randomBytes(24).toString('hex');
   res.locals.csrf=req.session.csrf;
   res.locals.me=req.session.uid?(await rows('SELECT u.id,u.name,u.role_code,r.label FROM users u JOIN roles r ON r.code=u.role_code WHERE u.id=$1 AND u.active',[req.session.uid]))[0]:null;
   if (req.session.uid && !res.locals.me) delete req.session.uid;
   next();
-});
+}));
 router.use((req,res,next)=>{
+  if(restorePath(req)) return only('admin')(req,res,()=>backupJson(req,res,next));
   if(req.method==='POST'&&/^\/operator\/save\/?$/i.test(req.path)) return only('operator')(req,res,()=>photoJson(req,res,next));
   next();
 });
@@ -88,7 +124,7 @@ function pwd(v) {
 }
 async function startSession(req,id) {
   await new Promise((resolve,reject)=>req.session.regenerate(e=>e?reject(e):resolve()));
-  req.session.uid=id;req.session.csrf=crypto.randomBytes(24).toString('hex');
+  req.session.uid=id;req.session.generation=sessionGeneration;req.session.csrf=crypto.randomBytes(24).toString('hex');
 }
 function filterStatus(v) {return Object.hasOwn(statuses,v)?v:'';}
 router.get('/session',(req,res)=>res.json({me:res.locals.me,csrf:req.session.csrf,homes,statuses,albums}));
@@ -221,6 +257,18 @@ router.get('/admin',only('admin'),async(req,res)=>{
   const log=await rows('SELECT a.*,u.name FROM audit_log a LEFT JOIN users u ON u.id=a.actor_id ORDER BY a.id DESC LIMIT 40');
   view(res,'admin','Пользователи и журнал',{users,roles,log});
 });
+router.post('/admin/backup',only('admin'),async(req,res)=>{
+  const file=await snapshot(db,res.locals.me.id,process.env.BACKUP_SECRET||process.env.SESSION_SECRET);
+  res.attachment('tropa-'+new Date().toISOString().replace(/[:.]/g,'-')+'.tropabackup').type('application/octet-stream').send(file);
+});
+router.post('/admin/backup/restore',only('admin'),async(req,res)=>{
+  if(req.body.confirm!=='RESTORE') throw new ValidationError('Подтвердите восстановление.');
+  const data=open(req.body.file,process.env.BACKUP_SECRET||process.env.SESSION_SECRET);
+  await restore(db,data,res.locals.me.id,req.body.password,bcrypt);
+  sessionGeneration=crypto.randomBytes(16).toString('hex');
+  await new Promise((resolve,reject)=>req.session.destroy(e=>e?reject(e):resolve()));
+  res.clearCookie('tropa.sid',{sameSite:'lax',httpOnly:true,secure:production}).json({to:'/login',message:'База восстановлена. Войдите заново.'});
+});
 router.post('/admin/users',only('admin'),async(req,res)=>{
   const name=stringField(req.body.name,'Имя',2,100),email=emailField(req.body.email),hash=await bcrypt.hash(pwd(req.body.password),10);
   if(!Object.hasOwn(homes,req.body.role)) throw new ValidationError('Укажите роль.');
@@ -245,7 +293,7 @@ router.use((err,req,res,next)=>{
   let status=err.status||500,msg=err instanceof DomainError?err.message:'Не удалось выполнить операцию.';
   if(err.code==='23505'){status=409;msg='Такая запись уже существует. Проверьте введённые данные.';}
   if(['22008','22007','23503','23514'].includes(err.code)){status=400;msg='Проверьте значения и связанные записи.';}
-  if(status===413) msg='Фотография слишком большая.';
+  if(status===413 && !(err instanceof DomainError)) msg='Слишком большой запрос.';
   if(status>=500) console.error(err.message);
   res.locals.me??=null;res.locals.csrf??='';res.locals.notice='';
   res.status(status).json({message:msg,code:status});

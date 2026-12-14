@@ -7,3 +7,6 @@ frontend/dist/
 *.dump
 *.backup
 public/img/upload-*.webp
+
+*.tropabackup
+qa-results.json

@@ -6,7 +6,9 @@
     "start": "node scripts/setup.js && node server/app.js",
     "setup": "node scripts/setup.js",
     "test": "node --test tests/workflow.test.js",
-    "build": "npm --prefix frontend ci --include=dev && npm --prefix frontend run build"
+    "build": "npm --prefix frontend ci --include=dev && npm --prefix frontend run build",
+    "test:backup": "node --test tests/backup.test.js",
+    "test:qa": "node tests/qa.js"
   },
   "dependencies": {
     "bcrypt": "^6.0.0",
